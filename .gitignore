@@ -1,0 +1,33 @@
+# Local-only pre-commit blocklist
+.pre-commit-blocklist.local
+.antigravity-plugins-manifest
+
+# Credentials, tokens, and environment files
+.env
+.env.*
+!.env.example
+token.json
+tokens.json
+credentials.json
+client_secret*.json
+service-account*.json
+service_account*.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Python and tool caches
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Logs, temporary files, and OS metadata
+*.log
+*.tmp
+*.bak
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini

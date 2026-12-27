@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+# Generic pre-commit safety guard for personal agent-config repositories.
+# Blocks secrets, runtime state files, oversized global rules (>24,000 bytes),
+# and any custom regex patterns defined in the untracked local file:
+#   .pre-commit-blocklist.local (one POSIX extended regex per line).
+#
+# Activated automatically by install.sh / install.ps1 via:
+#   git config core.hooksPath .githooks
+
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+LOCAL_BLOCKLIST="$REPO_ROOT/.pre-commit-blocklist.local"
+
+MAX_RULE_BYTES=24000
+WARN_RULE_BYTES=20000
+
+TAB_CHAR="$(printf '\t')"
+
+errors=0
+warnings=0
+
+err() {
+  printf '[pre-commit] ERROR: %s\n' "$1" >&2
+  errors=$((errors + 1))
+}
+
+warn() {
+  printf '[pre-commit] WARN: %s\n' "$1" >&2
+  warnings=$((warnings + 1))
+}
+
+is_binary_staged() {
+  local file="$1"
+  local numstat
+  numstat="$(git diff --cached --numstat -- "$file" 2>/dev/null | head -n 1 || true)"
+  case "$numstat" in
+    "-${TAB_CHAR}-"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_plugin_top_file() {
+  local lower_path="$1"
+  local expected_base="$2"
+  case "$lower_path" in
+    plugins/*/"$expected_base")
+      local rest="${lower_path#plugins/}"
+      local plugin_dir="${rest%/"$expected_base"}"
+      case "$plugin_dir" in
+        ""|*/*) return 1 ;;
+        *) return 0 ;;
+      esac
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+check_blocked_path() {
+  local file="$1"
+  local lower_path lower_base
+  lower_path="$(printf '%s' "$file" | tr '[:upper:]' '[:lower:]')"
+  lower_base="$(basename -- "$lower_path")"
+
+  # Disallowed runtime state or cache directories
+  if printf '%s\n' "$lower_path" | grep -Eq '(^|/)(brain|plugin_data|sidecar_data|__pycache__|\.venv|venv|node_modules)/'; then
+    err "Blocked runtime/cache path staged: $file"
+    return
+  fi
+  case "$lower_path" in
+    projects/*)
+      err "Blocked Antigravity local projects/ state staged: $file"
+      return
+      ;;
+  esac
+
+  # Allow native Antigravity plugin hooks.json and mcp_config.json directly under plugins/<name>/
+  # (contents are still scanned for secrets and local blocklist matches).
+  if is_plugin_top_file "$lower_path" "hooks.json"; then
+    return
+  fi
+  if is_plugin_top_file "$lower_path" "mcp_config.json"; then
+    warn "Plugin MCP config staged ($file); ensure no hardcoded tokens or machine-local paths are committed."
+    return
+  fi
+
+  # Exact disallowed filenames
+  case "$lower_base" in
+    config.json|mcp_config.json|hooks.json|plugin-secrets.json|.agent-config-manifest|\
+    .pre-commit-blocklist.local|\
+    token.json|tokens.json|credentials.json|secrets.json|secrets.yaml|secrets.yml|\
+    id_rsa|id_ed25519|id_ecdsa|id_dsa|\
+    .ds_store|thumbs.db|desktop.ini|\
+    build|owners|metadata)
+      err "Blocked sensitive, local-only, or build-system file staged: $file"
+      return
+      ;;
+    *.txtpb)
+      err "Blocked internal/eval textproto file staged: $file"
+      return
+      ;;
+    .env.example|.env.sample|.env.template)
+      return
+      ;;
+    .env|.env.*)
+      err "Blocked environment file staged: $file"
+      return
+      ;;
+    *.pub)
+      return
+      ;;
+    id_rsa.*|id_ed25519.*|id_ecdsa.*|id_dsa.*|\
+    client_secret*.json|service-account*.json|service_account*.json|\
+    *.pem|*.key|*.p12|*.pfx|*.jks|*.secret|*.secrets)
+      err "Blocked credential/key file staged: $file"
+      return
+      ;;
+  esac
+}
+
+check_rule_file() {
+  local file="$1"
+  case "$file" in
+    AGENTS.md|GEMINI.md|rules/*.md)
+      ;;
+    *)
+      return
+      ;;
+  esac
+
+  local byte_size
+  byte_size="$(git show ":$file" | wc -c | tr -d '[:space:]')"
+  if [ "$byte_size" -gt "$MAX_RULE_BYTES" ]; then
+    err "$file is $byte_size bytes (exceeds Antigravity's $MAX_RULE_BYTES-byte per-file truncation limit)."
+  elif [ "$byte_size" -gt "$WARN_RULE_BYTES" ]; then
+    warn "$file is $byte_size bytes (approaching Antigravity's $MAX_RULE_BYTES-byte per-file limit)."
+  fi
+
+  case "$file" in
+    AGENTS.md|GEMINI.md)
+      # Flag relative @[label](path) includes (resolved relative to ~/.gemini/, not ~/.gemini/config/)
+      local includes
+      includes="$(git show ":$file" | grep -Eo '@\[[^]]*\]\([^)]+\)' || true)"
+      if [ -n "$includes" ] && printf '%s\n' "$includes" | grep -Ev '^@\[[^]]*\]\((/|~/|https?://|[A-Za-z]:[/\\])' >/dev/null; then
+        warn "$file contains a relative @[label](path) include. Antigravity resolves global rule includes relative to ~/.gemini/, not ~/.gemini/config/."
+      fi
+      ;;
+  esac
+}
+
+check_secret_patterns() {
+  local file="$1"
+
+  # Avoid self-matching regex definitions inside this hook script
+  if [ "$file" = ".githooks/pre-commit" ]; then
+    return
+  fi
+
+  local content_matches
+  # Built-in high-confidence secret regexes (POSIX ERE)
+  local secret_regex
+  secret_regex='-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----|AIza[0-9A-Za-z_-]{35}|GOCSPX-[0-9A-Za-z_-]{20,}|ya29\.[0-9A-Za-z_-]{20,}|(ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{36}|github_pat_[0-9A-Za-z_]{40,}|sk-(proj-|ant-api[0-9]{2}-)?[0-9A-Za-z_-]{32,}|(AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,}|"refresh_token"[[:space:]]*:[[:space:]]*"1//[0-9A-Za-z_-]{20,}"'
+
+  content_matches="$(git show ":$file" | grep -En -e "$secret_regex" | head -n 5 || true)"
+  if [ -n "$content_matches" ]; then
+    local line_nums
+    line_nums="$(printf '%s\n' "$content_matches" | cut -d: -f1 | tr '\n' ',' | sed 's/,$//')"
+    err "Potential secret detected in $file (line(s): $line_nums)."
+  fi
+}
+
+# Pre-load and validate .pre-commit-blocklist.local once (avoids duplicate warnings per file)
+BLOCKLIST_PATTERNS=()
+BLOCKLIST_LINE_NOS=()
+load_local_blocklist() {
+  if [ ! -f "$LOCAL_BLOCKLIST" ] || [ ! -r "$LOCAL_BLOCKLIST" ]; then
+    return
+  fi
+
+  local line_no=0
+  local raw_line pattern rc
+  while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+    line_no=$((line_no + 1))
+    # Strip trailing CR for Windows CRLF compatibility
+    pattern="${raw_line%$'\r'}"
+    # Skip blank, whitespace-only, and comment lines
+    if printf '%s\n' "$pattern" | grep -Eq '^[[:space:]]*($|#)'; then
+      continue
+    fi
+
+    rc=0
+    printf '' | grep -Eiq -e "$pattern" 2>/dev/null || rc=$?
+    if [ "$rc" -ge 2 ]; then
+      warn "Invalid regex on line #$line_no of .pre-commit-blocklist.local (skipped)."
+      continue
+    fi
+
+    BLOCKLIST_PATTERNS+=("$pattern")
+    BLOCKLIST_LINE_NOS+=("$line_no")
+  done < "$LOCAL_BLOCKLIST"
+}
+
+check_local_blocklist() {
+  local file="$1"
+  if [ "${#BLOCKLIST_PATTERNS[@]}" -eq 0 ]; then
+    return
+  fi
+
+  local idx=0
+  local count="${#BLOCKLIST_PATTERNS[@]}"
+  local pattern line_no matched_lines line_nums
+  while [ "$idx" -lt "$count" ]; do
+    pattern="${BLOCKLIST_PATTERNS[$idx]}"
+    line_no="${BLOCKLIST_LINE_NOS[$idx]}"
+
+    if printf '%s\n' "$file" | grep -Eiq -e "$pattern" 2>/dev/null; then
+      err "Path '$file' matched local blocklist rule #$line_no (.pre-commit-blocklist.local)."
+    fi
+
+    if ! is_binary_staged "$file"; then
+      matched_lines="$(git show ":$file" | grep -Ein -e "$pattern" 2>/dev/null | head -n 5 || true)"
+      if [ -n "$matched_lines" ]; then
+        line_nums="$(printf '%s\n' "$matched_lines" | cut -d: -f1 | tr '\n' ',' | sed 's/,$//')"
+        err "Content in '$file' (line(s): $line_nums) matched local blocklist rule #$line_no (.pre-commit-blocklist.local)."
+      fi
+    fi
+
+    idx=$((idx + 1))
+  done
+}
+
+load_local_blocklist
+
+staged_count=0
+while IFS= read -r -d '' file; do
+  staged_count=$((staged_count + 1))
+  check_blocked_path "$file"
+  check_local_blocklist "$file"
+  if ! is_binary_staged "$file"; then
+    check_rule_file "$file"
+    check_secret_patterns "$file"
+  fi
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+
+if [ "$staged_count" -eq 0 ]; then
+  exit 0
+fi
+
+if [ "$errors" -gt 0 ]; then
+  printf '\n[pre-commit] Blocked commit with %d error(s) and %d warning(s).\n' "$errors" "$warnings" >&2
+  printf '[pre-commit] Fix the issues above, or bypass intentionally with: git commit --no-verify\n' >&2
+  exit 1
+fi
+
+if [ "$warnings" -gt 0 ]; then
+  printf '[pre-commit] Passed with %d warning(s).\n' "$warnings" >&2
+fi
+
+exit 0

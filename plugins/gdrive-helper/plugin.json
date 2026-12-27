@@ -1,0 +1,29 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "gdrive-helper",
+  "displayName": "Google Drive Helper",
+  "version": "1.0.0",
+  "description": "Step-by-step Google Drive decluttering assistant with 5-at-a-time reversible Trash approvals, mystery-file previews, and a 10-pillar Expert Mode engine.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Eduardo Coria",
+    "url": "https://github.com/coriaedu"
+  },
+  "homepage": "https://github.com/coriaedu/antigravity-plugins/tree/main/plugins/gdrive-helper",
+  "repository": "https://github.com/coriaedu/antigravity-plugins",
+  "license": "MIT",
+  "keywords": [
+    "google-drive",
+    "gdrive",
+    "declutter",
+    "cleanup",
+    "organization",
+    "duplicates",
+    "audit"
+  ],
+  "suggestedPrompts": [
+    "Help me clean up and declutter my Google Drive",
+    "Check my personal Google Drive for duplicate files, clutter, and public links",
+    "Run Expert Mode to perform a full 10-pillar Google Drive audit"
+  ]
+}
